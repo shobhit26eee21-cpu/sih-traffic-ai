@@ -1,0 +1,11 @@
+
+streamlit
+streamlit-webrtc
+streamlit-autorefresh
+av
+opencv-python-headless
+numpy<2
+pandas
+plotly
+ultralytics
+easyocr
