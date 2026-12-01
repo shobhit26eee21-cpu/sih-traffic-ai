@@ -1,4 +1,3 @@
-
 import streamlit as st
 import cv2
 import time
@@ -16,7 +15,6 @@ from streamlit_webrtc import (
     WebRtcMode
 )
 from streamlit_autorefresh import st_autorefresh
-
 from traffic_logic import decide_signal_phase
 
 
@@ -144,10 +142,42 @@ if not st.session_state.intro_complete:
 
 
 # =====================================================
-# 3. DASHBOARD HEADER
+# 3. MOBILE LAYOUT + DASHBOARD HEADER
 # =====================================================
 
+st.markdown("""
+<style>
+@media (max-width: 768px) {
+    [data-testid="stAppViewContainer"] .main .block-container {
+        padding-left: 0.8rem;
+        padding-right: 0.8rem;
+        padding-top: 1rem;
+    }
+
+    [data-testid="stHorizontalBlock"] {
+        flex-wrap: wrap;
+        gap: 0.6rem;
+    }
+
+    [data-testid="column"] {
+        min-width: 45% !important;
+        flex: 1 1 45% !important;
+    }
+
+    video {
+        width: 100% !important;
+        height: auto !important;
+    }
+
+    [data-testid="stMetric"] {
+        padding: 0.4rem;
+    }
+}
+</style>
+""", unsafe_allow_html=True)
+
 st.title("🚦 AI Smart Traffic Command Center")
+
 st.caption(
     "Adaptive Traffic Detection | Smart Signal Analytics | "
     "Team Tech Titans | SIH1607"
@@ -159,17 +189,15 @@ st.caption(
 # =====================================================
 
 @st.cache_resource
-def load_model():
 
+def load_model():
     try:
         torch.set_num_threads(1)
         torch.set_num_interop_threads(1)
     except Exception:
         pass
 
-    model = YOLO("yolov8n.pt")
-
-    return model
+    return YOLO("yolov8n.pt")
 
 
 # =====================================================
@@ -210,7 +238,6 @@ REAL_DISTANCE_METERS = 8.0
 # =====================================================
 
 def empty_stats():
-
     return {
         "car": 0,
         "motorcycle": 0,
@@ -228,7 +255,8 @@ def empty_stats():
         "reason": "Start camera to begin",
         "fuel_saved": 0,
         "co2_saved": 0,
-        "pcu_scores": {}
+        "pcu_scores": {},
+        "camera_resolution": "Waiting for camera"
     }
 
 
@@ -238,20 +266,24 @@ def empty_stats():
 
 class TrafficProcessor(VideoProcessorBase):
 
-    def __init__(self, speed_limit=50):
-
+    def __init__(
+        self,
+        speed_limit=50,
+        inference_size=320,
+        inference_interval=5
+    ):
         self.model = load_model()
         self.speed_limit = speed_limit
+        self.inference_size = inference_size
+        self.inference_interval = inference_interval
 
         self.lock = threading.Lock()
-
         self.frame_count = 0
-        self.last_inference_time = 0
         self.last_decision_time = 0
 
         self.vehicle_tracker = {}
         self.latest_stats = empty_stats()
-
+        self.actual_resolution = "Waiting for camera"
         self.last_boxes = []
 
         self.last_counts = {
@@ -274,61 +306,61 @@ class TrafficProcessor(VideoProcessorBase):
 
         self.processing_error = None
 
-    # =================================================
-    # FRAME PROCESSING
-    # =================================================
-
     def recv(self, frame):
-
         image = frame.to_ndarray(format="bgr24")
-
         original_h, original_w = image.shape[:2]
 
-        max_dimension = 480
+        actual_resolution = f"{original_w} x {original_h}"
+        with self.lock:
+            self.actual_resolution = actual_resolution
 
-        scale = min(
+        # Keep the incoming phone video at its requested size, but
+        # send a smaller copy to YOLO to reduce CPU load.
+        inference_scale = min(
             1.0,
-            max_dimension / max(original_w, original_h)
+            self.inference_size / max(original_w, original_h)
         )
 
-        if scale < 1.0:
-            image = cv2.resize(
+        if inference_scale < 1.0:
+            inference_image = cv2.resize(
                 image,
                 (
-                    int(original_w * scale),
-                    int(original_h * scale)
+                    max(1, int(original_w * inference_scale)),
+                    max(1, int(original_h * inference_scale))
                 ),
                 interpolation=cv2.INTER_AREA
             )
+        else:
+            inference_image = image.copy()
 
-        h, w = image.shape[:2]
+        inference_h, inference_w = inference_image.shape[:2]
+        scale_x = original_w / inference_w
+        scale_y = original_h / inference_h
 
-        line_1_y = int(h * 0.35)
-        line_2_y = int(h * 0.75)
+        line_1_y = int(original_h * 0.35)
+        line_2_y = int(original_h * 0.75)
 
         current_time = time.time()
         self.frame_count += 1
-
-        should_infer = (self.frame_count % 3 == 1)
+        should_infer = (
+            self.frame_count % self.inference_interval == 1
+        )
 
         if should_infer:
-
             try:
-
                 results = self.model.track(
-                    source=image,
+                    source=inference_image,
                     persist=True,
-                    conf=0.35,
+                    conf=0.40,
                     iou=0.45,
                     classes=TARGET_CLASSES,
-                    imgsz=416,
-                    max_det=30,
+                    imgsz=self.inference_size,
+                    max_det=15,
                     device="cpu",
                     verbose=False
                 )
 
                 boxes_data = results[0].boxes
-
                 detected_boxes = []
 
                 live_counts = {
@@ -339,15 +371,11 @@ class TrafficProcessor(VideoProcessorBase):
                     "bicycle": 0
                 }
 
-                if (
-                    boxes_data is not None
-                    and len(boxes_data) > 0
-                ):
-
+                if boxes_data is not None and len(boxes_data) > 0:
                     boxes = (
                         boxes_data.xyxy.cpu()
                         .numpy()
-                        .astype(int)
+                        .astype(float)
                     )
 
                     classes = (
@@ -368,24 +396,24 @@ class TrafficProcessor(VideoProcessorBase):
                     for box, class_id, track_id in zip(
                         boxes, classes, ids
                     ):
-
                         vehicle_type = VEHICLE_NAMES.get(class_id)
-
                         if vehicle_type is None:
                             continue
 
-                        x1, y1, x2, y2 = box
+                        x1 = int(box[0] * scale_x)
+                        y1 = int(box[1] * scale_y)
+                        x2 = int(box[2] * scale_x)
+                        y2 = int(box[3] * scale_y)
 
-                        x1 = max(0, min(w - 1, x1))
-                        x2 = max(0, min(w - 1, x2))
-                        y1 = max(0, min(h - 1, y1))
-                        y2 = max(0, min(h - 1, y2))
+                        x1 = max(0, min(original_w - 1, x1))
+                        x2 = max(0, min(original_w - 1, x2))
+                        y1 = max(0, min(original_h - 1, y1))
+                        y2 = max(0, min(original_h - 1, y2))
 
                         if x2 <= x1 or y2 <= y1:
                             continue
 
                         live_counts[vehicle_type] += 1
-
                         center_y = int((y1 + y2) / 2)
 
                         if track_id not in self.vehicle_tracker:
@@ -397,62 +425,56 @@ class TrafficProcessor(VideoProcessorBase):
                         tracker = self.vehicle_tracker[track_id]
 
                         if (
-                            abs(center_y - line_1_y) < 12
+                            abs(center_y - line_1_y) < 15
                             and tracker["start_time"] is None
                         ):
                             tracker["start_time"] = current_time
 
                         elif (
-                            abs(center_y - line_2_y) < 12
+                            abs(center_y - line_2_y) < 15
                             and tracker["start_time"] is not None
                             and tracker["speed"] is None
                         ):
-
                             elapsed = (
                                 current_time - tracker["start_time"]
                             )
 
                             if elapsed > 0.1:
                                 tracker["speed"] = round(
-                                    (
-                                        REAL_DISTANCE_METERS / elapsed
-                                    ) * 3.6,
+                                    (REAL_DISTANCE_METERS / elapsed) * 3.6,
                                     1
                                 )
-
-                        speed = tracker["speed"]
 
                         detected_boxes.append({
                             "box": (x1, y1, x2, y2),
                             "type": vehicle_type,
                             "id": int(track_id),
-                            "speed": speed
+                            "speed": tracker["speed"]
                         })
 
                 self.last_boxes = detected_boxes
                 self.last_counts = live_counts
                 self.processing_error = None
-                self.last_inference_time = current_time
+
+                if len(self.vehicle_tracker) > 1000:
+                    self.vehicle_tracker.clear()
 
             except Exception as error:
-
                 self.processing_error = str(error)
                 print("AI inference error:", error)
 
         # Draw detection lines.
-
         cv2.line(
             image,
             (0, line_1_y),
-            (w, line_1_y),
+            (original_w, line_1_y),
             (255, 120, 0),
             2
         )
-
         cv2.line(
             image,
             (0, line_2_y),
-            (w, line_2_y),
+            (original_w, line_2_y),
             (0, 0, 255),
             2
         )
@@ -460,39 +482,34 @@ class TrafficProcessor(VideoProcessorBase):
         cv2.putText(
             image,
             "LINE 1",
-            (8, max(18, line_1_y - 7)),
+            (10, max(25, line_1_y - 10)),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.45,
+            0.65,
             (255, 120, 0),
-            1
+            2
         )
-
         cv2.putText(
             image,
             "LINE 2",
-            (8, max(18, line_2_y - 7)),
+            (10, max(25, line_2_y - 10)),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.45,
+            0.65,
             (0, 0, 255),
-            1
+            2
         )
 
-        # Draw vehicle detections.
-
+        # Draw vehicle boxes.
         for item in self.last_boxes:
-
             x1, y1, x2, y2 = item["box"]
             vehicle_type = item["type"]
             track_id = item["id"]
             speed = item["speed"]
-
             color = COLORS[vehicle_type]
 
             if speed is None:
                 speed_label = "Measuring..."
             else:
                 speed_label = f"{speed} km/h"
-
                 if speed > self.speed_limit:
                     speed_label += " OVERSPEED"
                     color = (0, 0, 255)
@@ -509,23 +526,18 @@ class TrafficProcessor(VideoProcessorBase):
                 color,
                 2
             )
-
             cv2.putText(
                 image,
                 label,
-                (x1, max(15, y1 - 6)),
+                (x1, max(20, y1 - 8)),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.38,
+                0.55,
                 color,
-                1
+                2
             )
 
-        # =================================================
-        # ADAPTIVE TRAFFIC SIGNAL DECISION
-        # =================================================
-
+        # Adaptive traffic signal decision.
         if current_time - self.last_decision_time >= 2.0:
-
             north_vehicles = {
                 "car": self.last_counts["car"],
                 "motorcycle": self.last_counts["motorcycle"],
@@ -534,12 +546,10 @@ class TrafficProcessor(VideoProcessorBase):
             }
 
             traffic_state = {
-
                 "NORTH": {
                     "vehicles": north_vehicles,
                     "emergency": False
                 },
-
                 "SOUTH": {
                     "vehicles": {
                         "car": 4,
@@ -549,7 +559,6 @@ class TrafficProcessor(VideoProcessorBase):
                     },
                     "emergency": False
                 },
-
                 "EAST": {
                     "vehicles": {
                         "car": 2,
@@ -559,7 +568,6 @@ class TrafficProcessor(VideoProcessorBase):
                     },
                     "emergency": False
                 },
-
                 "WEST": {
                     "vehicles": {
                         "car": 1,
@@ -572,9 +580,7 @@ class TrafficProcessor(VideoProcessorBase):
             }
 
             try:
-
                 decision = decide_signal_phase(traffic_state)
-
                 self.last_signal_data = {
                     "phase": decision["target_phase"],
                     "green_time": decision["green_time"],
@@ -584,11 +590,8 @@ class TrafficProcessor(VideoProcessorBase):
                     "co2_saved": decision["co2_saved_kg"],
                     "pcu_scores": decision["pcu_scores"]
                 }
-
             except Exception as error:
-
                 print("Traffic logic error:", error)
-
                 self.last_signal_data = {
                     "phase": "ERROR",
                     "green_time": 0,
@@ -602,31 +605,27 @@ class TrafficProcessor(VideoProcessorBase):
             self.last_decision_time = current_time
 
         # Update dashboard statistics.
-
         with self.lock:
-
             self.latest_stats = {
                 **self.last_counts,
-
                 "ambulance": 0,
                 "police": 0,
                 "fire_brigade": 0,
-
                 "emergency": False,
                 "priority": None,
-
-                **self.last_signal_data
+                **self.last_signal_data,
+                "camera_resolution": self.actual_resolution
             }
 
         if self.processing_error:
             cv2.putText(
                 image,
                 "AI processing retrying...",
-                (8, h - 12),
+                (10, original_h - 15),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.45,
+                0.6,
                 (0, 0, 255),
-                1
+                2
             )
 
         return av.VideoFrame.from_ndarray(
@@ -636,7 +635,7 @@ class TrafficProcessor(VideoProcessorBase):
 
 
 # =====================================================
-# 8. SIDEBAR SETTINGS
+# 8. SIDEBAR SETTINGS + ALL QUALITY OPTIONS
 # =====================================================
 
 st.sidebar.header("🕹️ System Controls")
@@ -650,13 +649,85 @@ speed_limit = st.sidebar.slider(
 
 camera_direction = st.sidebar.selectbox(
     "Select Camera",
-    ["Back Camera", "Front Camera"]
+    ["Back Camera", "Front Camera"],
+    key="camera_direction_v2"
 )
 
 facing_mode = (
     "environment"
     if camera_direction == "Back Camera"
     else "user"
+)
+
+st.sidebar.divider()
+st.sidebar.subheader("📷 Camera Quality")
+
+# Balanced is the phone-friendly default. HD / Full HD / 2K / 4K
+# remain available, but use lower FPS to reduce mobile data and load.
+QUALITY_SETTINGS = {
+    "Balanced Recommendation (480p)": {
+        "width": 854,
+        "height": 480,
+        "fps": 8
+    },
+    "144p - Very Low Data": {
+        "width": 256,
+        "height": 144,
+        "fps": 8
+    },
+    "240p - Low Data": {
+        "width": 426,
+        "height": 240,
+        "fps": 10
+    },
+    "360p - Smooth": {
+        "width": 640,
+        "height": 360,
+        "fps": 10
+    },
+    "480p - Standard": {
+        "width": 854,
+        "height": 480,
+        "fps": 10
+    },
+    "720p - HD": {
+        "width": 1280,
+        "height": 720,
+        "fps": 8
+    },
+    "1080p - Full HD": {
+        "width": 1920,
+        "height": 1080,
+        "fps": 5
+    },
+    "1440p - 2K": {
+        "width": 2560,
+        "height": 1440,
+        "fps": 3
+    },
+    "2160p - 4K": {
+        "width": 3840,
+        "height": 2160,
+        "fps": 2
+    }
+}
+
+quality_mode = st.sidebar.selectbox(
+    "Choose video quality",
+    options=list(QUALITY_SETTINGS.keys()),
+    index=0,
+    key="camera_quality_mode_mobile_v3"
+)
+
+camera_settings = QUALITY_SETTINGS[quality_mode]
+
+st.sidebar.caption(
+    "Phone ke liye Balanced ya 480p se start karein. "
+    "720p HD aur usse upar ki quality par lag/data badh sakta hai."
+)
+st.sidebar.caption(
+    "Selected resolution ek request hai. Actual quality phone, "
+    "browser, network aur server par depend karegi."
 )
 
 
@@ -667,8 +738,8 @@ facing_mode = (
 st.subheader("📹 Live Traffic Camera")
 
 st.info(
-    "START button dabayein. Browser camera permission maangega. "
-    "Permission Allow karein. Camera processing lightweight mode mein hai."
+    "START dabayein aur browser camera permission Allow karein. "
+    "Quality badalne ke baad camera reconnect ho sakta hai."
 )
 
 rtc_configuration = {
@@ -680,39 +751,69 @@ rtc_configuration = {
 }
 
 ctx = webrtc_streamer(
-
-    key=f"sih-traffic-camera-{camera_direction}",
-
+    key=(
+        f"sih-traffic-camera-mobile-v3-"
+        f"{camera_direction}-"
+        f"{quality_mode}"
+    ),
     mode=WebRtcMode.SENDRECV,
-
     rtc_configuration=rtc_configuration,
-
     media_stream_constraints={
         "video": {
             "facingMode": facing_mode,
-            "width": {"ideal": 640},
-            "height": {"ideal": 480},
-            "frameRate": {"ideal": 15, "max": 15}
+            "width": {
+                "ideal": camera_settings["width"]
+            },
+            "height": {
+                "ideal": camera_settings["height"]
+            },
+            "frameRate": {
+                "ideal": camera_settings["fps"],
+                "max": camera_settings["fps"]
+            }
         },
         "audio": False
     },
-
     video_processor_factory=lambda: TrafficProcessor(
-        speed_limit=speed_limit
+        speed_limit=speed_limit,
+        inference_size=320,
+        inference_interval=5
     ),
-
     async_processing=True
 )
+
+st.caption(
+    f"Selected Quality: {quality_mode} | "
+    f"Requested Resolution: "
+    f"{camera_settings['width']} x "
+    f"{camera_settings['height']} | "
+    f"Requested FPS: {camera_settings['fps']}"
+)
+
+if ctx.video_processor is not None:
+    processor = ctx.video_processor
+    with processor.lock:
+        current_resolution = processor.actual_resolution
+
+    st.success(
+        f"Actual Camera Resolution: {current_resolution}"
+    )
+else:
+    st.info(
+        "Camera start hone ke baad actual resolution yahan dikhega."
+    )
 
 
 # =====================================================
 # 10. DASHBOARD REFRESH
 # =====================================================
 
+# A 15-second refresh keeps dashboard figures updated while
+# avoiding unnecessary frequent page reruns on mobile.
 st_autorefresh(
-    interval=3000,
+    interval=15000,
     limit=None,
-    key="traffic_dashboard_refresh"
+    key="traffic_dashboard_refresh_mobile_v2"
 )
 
 
@@ -723,9 +824,7 @@ st_autorefresh(
 stats = empty_stats()
 
 if ctx.video_processor is not None:
-
     processor = ctx.video_processor
-
     with processor.lock:
         stats = processor.latest_stats.copy()
 
@@ -738,23 +837,19 @@ st.divider()
 st.subheader("🚗 Live Vehicle Detection")
 
 col1, col2, col3, col4 = st.columns(4)
-
 col1.metric("Cars", stats["car"])
 col2.metric("Motorcycles", stats["motorcycle"])
 col3.metric("Buses", stats["bus"])
 col4.metric("Trucks", stats["truck"])
 
 col5, col6, col7 = st.columns(3)
-
 col5.metric("Bicycles", stats["bicycle"])
 col6.metric("Ambulances", "Disabled")
 col7.metric("Police", "Disabled")
 
-# FIXED: Added quotation marks around the complete text.
-
 st.caption(
-    "Emergency vehicle OCR recognition is temporarily disabled "
-    "while camera stability is being tested."
+    "Emergency vehicle recognition is temporarily disabled. "
+    "This version focuses on camera stability and vehicle detection."
 )
 
 
@@ -766,30 +861,27 @@ st.divider()
 st.subheader("🚦 Smart Signal Controller")
 
 signal_col1, signal_col2 = st.columns(2)
-
 signal_col1.metric(
     "Target Green Phase",
     stats["phase"]
 )
-
 signal_col2.metric(
     "Allocated Green Time",
     f"{stats['green_time']} seconds"
 )
 
 if stats["phase"] == "ERROR":
-
-    st.error("Traffic logic error: " + str(stats["reason"]))
-
+    st.error(
+        "Traffic logic error: " + str(stats["reason"])
+    )
 elif stats["phase"] != "WAITING":
-
     st.success(
         "🟢 ADAPTIVE TRAFFIC FLOW: " + str(stats["reason"])
     )
-
 else:
-
-    st.info("Camera start karein, traffic analysis shuru hoga.")
+    st.info(
+        "Camera start karein, traffic analysis shuru hoga."
+    )
 
 
 # =====================================================
@@ -800,7 +892,6 @@ st.divider()
 st.subheader("📊 Traffic Density Analytics")
 
 if stats["pcu_scores"]:
-
     df = pd.DataFrame({
         "Approach": list(stats["pcu_scores"].keys()),
         "PCU Density": list(stats["pcu_scores"].values())
@@ -813,19 +904,17 @@ if stats["pcu_scores"]:
         color="Approach",
         title="Traffic Density by Direction"
     )
-
     fig.update_layout(
         margin=dict(l=10, r=10, t=40, b=10)
     )
-
     st.plotly_chart(
         fig,
         use_container_width=True
     )
-
 else:
-
-    st.info("Traffic density chart camera start hone ke baad dikhega.")
+    st.info(
+        "Traffic density chart camera start hone ke baad dikhega."
+    )
 
 
 # =====================================================
@@ -836,12 +925,10 @@ st.divider()
 st.subheader("🌱 Environmental Impact")
 
 save_col1, save_col2 = st.columns(2)
-
 save_col1.metric(
     "Estimated Fuel Saved",
     f"{stats['fuel_saved']} L"
 )
-
 save_col2.metric(
     "Estimated CO2 Avoided",
     f"{stats['co2_saved']} kg"
@@ -858,17 +945,14 @@ st.caption(
     "AI Smart Traffic Command Center | SIH1607 | "
     "YOLOv8n | OpenCV | Streamlit | WebRTC"
 )
-
 st.caption("Made by Team Tech Titans")
-
 st.caption(
-    "Note: Speed values are estimates and require proper "
+    "Important: Speed values are estimates and require proper "
     "camera calibration. Other road directions currently use "
     "sample traffic values. Signal recommendations are software "
     "analytics, not direct control of real traffic lights."
 )
-
 st.caption(
-    "Emergency vehicle recognition is temporarily disabled "
-    "during camera stability testing."
+    "Camera quality depends on the phone camera, browser, "
+    "network connection and cloud server capacity."
 )
